@@ -30,6 +30,10 @@ from .models.adapters import (
     AttentionLayerAdapter,
     TransformerLayerAdapter,
     BertLayerAdapter,
+    GatedFFNLayerAdapter,
+    DecoderLayerAdapter,
+    LlamaLayerAdapter,
+    Qwen3LayerAdapter,
     register_adapter,
     resolve_adapter,
 )
@@ -55,7 +59,7 @@ from .measurement.ffn_calibration import CalibrationStats, FFNCalibrator
 from .measurement.head_calibration import HeadStats, HeadCalibrator
 from .analysis.clustering import kmeans_assign
 from .analysis.network_scanner import NetworkSaliencyScanner
-from .analysis.head_analysis import AttentionHeadAnalyzer, ov_norms, ov_similarity
+from .analysis.head_analysis import AttentionHeadAnalyzer, expand_kv_heads, ov_norms, ov_similarity
 from .surgery.ffn_surgery import FFNSurgeon
 from .surgery.attention_surgery import AttentionSurgeon
 from .selection.ffn_selectors import (
@@ -74,7 +78,18 @@ from .selection.head_selectors import (
     ActivationAwareHeadSelector,
     GradientHeadSelector,
     RedundantHeadSelector,
+    GQAHeadSelector,
     HEAD_SIMILARITIES,
+)
+from .pipeline.recipe import prune_llm
+from .selection.baselines import (
+    FFN_BASELINES,
+    HEAD_BASELINES,
+    FluctuationNeuronSelector,
+    MagnitudeHeadSelector,
+    RandomHeadSelector,
+    RandomNeuronSelector,
+    needs_calibration,
 )
 from .pipeline.workflow import (
     prune_ffn_layer,
@@ -84,6 +99,14 @@ from .pipeline.workflow import (
     prune_model_attention,
 )
 from .measurement.activation_recording import ActivationRecorder
+from .measurement.perplexity import (
+    PerplexityResult,
+    calibration_batches,
+    load_text,
+    perplexity,
+    tokenize_corpus,
+)
+from .measurement.zero_shot import zero_shot_eval
 from .analysis.redundancy import JaccardTwinFinder
 
 __all__ = [
@@ -95,6 +118,10 @@ __all__ = [
     "AttentionLayerAdapter",
     "TransformerLayerAdapter",
     "BertLayerAdapter",
+    "GatedFFNLayerAdapter",
+    "DecoderLayerAdapter",
+    "LlamaLayerAdapter",
+    "Qwen3LayerAdapter",
     "register_adapter",
     "resolve_adapter",
     "PruneBudgetMixin",
@@ -121,6 +148,7 @@ __all__ = [
     "kmeans_assign",
     "NetworkSaliencyScanner",
     "AttentionHeadAnalyzer",
+    "expand_kv_heads",
     "ov_norms",
     "ov_similarity",
     "FFNSurgeon",
@@ -138,12 +166,27 @@ __all__ = [
     "ActivationAwareHeadSelector",
     "GradientHeadSelector",
     "RedundantHeadSelector",
+    "GQAHeadSelector",
     "HEAD_SIMILARITIES",
+    "FFN_BASELINES",
+    "HEAD_BASELINES",
+    "FluctuationNeuronSelector",
+    "MagnitudeHeadSelector",
+    "RandomHeadSelector",
+    "RandomNeuronSelector",
+    "needs_calibration",
+    "prune_llm",
     "prune_ffn_layer",
     "prune_model_ffn",
     "prune_attention_heads",
     "prune_attention_layer",
     "prune_model_attention",
     "ActivationRecorder",
+    "PerplexityResult",
+    "calibration_batches",
+    "load_text",
+    "perplexity",
+    "tokenize_corpus",
+    "zero_shot_eval",
     "JaccardTwinFinder",
 ]

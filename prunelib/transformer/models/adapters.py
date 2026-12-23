@@ -64,6 +64,11 @@ class LayerStackAdapter(ABC):
 
 
 class FFNLayerAdapter(LayerStackAdapter):
+    # False for a plain two-matrix FFN (`act(x @ W_in) @ W_out`). A
+    # `GatedFFNLayerAdapter` (Llama / Qwen / Mistral SwiGLU blocks) sets
+    # this True, and consumers then use `get_gated_ffn` instead of `get_ffn`.
+    is_gated = False
+
     @abstractmethod
     def get_ffn(self, layer_idx: int):
         """Return (intermediate_linear, output_linear) for the layer's FFN block."""
@@ -97,6 +102,54 @@ class FFNLayerAdapter(LayerStackAdapter):
             "`model.encoder.layer[i].intermediate`)."
         )
 
+    def get_activation_site(self, layer_idx: int):
+        """`(module, pre)`: where to hook to see the FFN's post-activation
+        hidden tensor. `pre=False` means the module's *output* is that
+        tensor (BERT's `intermediate`); `pre=True` means it is the module's
+        *input* (the down projection of a gated FFN, whose hidden state
+        `act(gate(x)) * up(x)` is never the output of any module).
+
+        Calibration and recording go through this, not through
+        `get_activation_module` directly. The default defers to
+        `get_activation_module`, so existing adapters are unchanged.
+        """
+        return self.get_activation_module(layer_idx), False
+
+
+class GatedFFNLayerAdapter(FFNLayerAdapter):
+    """A gated FFN: `down(act(gate(x)) * up(x))`, the SwiGLU block of Llama,
+    Mistral, Qwen and their relatives.
+
+    Neuron `i` of the hidden layer owns row `i` of `gate` and of `up` and
+    column `i` of `down`, so a cut must slice all three together
+    (`FFNSurgeon.resize_gated`). The plain `get_ffn` / `set_ffn` pair
+    cannot describe that, so here they raise instead of silently handing
+    back two of the three matrices.
+    """
+
+    is_gated = True
+
+    @abstractmethod
+    def get_gated_ffn(self, layer_idx: int):
+        """Return `(gate_linear, up_linear, down_linear)` for the layer."""
+
+    @abstractmethod
+    def set_gated_ffn(self, layer_idx: int, gate: nn.Linear, up: nn.Linear,
+                      down: nn.Linear) -> None:
+        """Install a resized `(gate, up, down)` triple back onto the model."""
+
+    def get_ffn(self, layer_idx: int):
+        raise TypeError(
+            f"{type(self).__name__} is a gated FFN (gate/up/down); use get_gated_ffn() "
+            "instead of get_ffn()."
+        )
+
+    def set_ffn(self, layer_idx: int, intermediate, output) -> None:
+        raise TypeError(
+            f"{type(self).__name__} is a gated FFN (gate/up/down); use set_gated_ffn() "
+            "instead of set_ffn()."
+        )
+
 
 class AttentionLayerAdapter(LayerStackAdapter):
     """Three required members: the head count, and getting / setting the
@@ -120,13 +173,26 @@ class AttentionLayerAdapter(LayerStackAdapter):
         same reason; see `BertLayerAdapter.set_attention_heads`.
         """
 
+    def num_key_value_heads(self, layer_idx: int) -> int:
+        """How many key/value heads layer `layer_idx` has.
+
+        Equal to `num_attention_heads` for multi-head attention (the
+        default, so BERT-style adapters need not override it). Smaller for
+        grouped-query attention, where each key/value head is shared by
+        `num_attention_heads // num_key_value_heads` consecutive query
+        heads: query head `h` reads key/value head `h // group_size`.
+        """
+        return self.num_attention_heads(layer_idx)
+
     @abstractmethod
     def get_attention_heads(self, layer_idx: int):
         """Return `(query, key, value, output)` Linear modules for the
-        layer's multi-head attention block: `query`/`key`/`value` partition
-        their output rows into per-head blocks, `output` is the attention
-        block's output projection, whose input columns partition the same
-        way.
+        layer's multi-head attention block: `query` partitions its output
+        rows into per-head blocks, `output` is the attention block's output
+        projection, whose input columns partition the same way. `key` and
+        `value` partition theirs into key/value-head blocks, which are the
+        same blocks as the query's unless the layer uses grouped-query
+        attention (`num_key_value_heads`).
         """
 
     @abstractmethod
@@ -135,6 +201,12 @@ class AttentionLayerAdapter(LayerStackAdapter):
         """Install a resized `(query, key, value, output)` quartet and
         update the per-layer head-count bookkeeping the model's own forward
         pass relies on to reshape Q/K/V into heads.
+
+        An adapter for a grouped-query model also accepts `num_kv_heads=`
+        (the new key/value head count) and must record it. It is passed
+        only when the layer's key/value head count differs from its query
+        head count, so an adapter that only knows multi-head attention
+        keeps working with this exact signature.
         """
 
     def get_query_weight(self, layer_idx: int):
@@ -203,13 +275,175 @@ class BertLayerAdapter(TransformerLayerAdapter):
         self_attn.all_head_size = num_heads * self_attn.attention_head_size
 
 
+class DecoderLayerAdapter(GatedFFNLayerAdapter, AttentionLayerAdapter):
+    """Adapter for HuggingFace decoder-only models built from
+    `model.layers[i].self_attn.{q,k,v,o}_proj` and
+    `model.layers[i].mlp.{gate,up,down}_proj`: Llama, Mistral, Qwen2, Qwen3
+    and anything else with that naming. Give it the model that owns
+    `.layers` (for a `*ForCausalLM`, `resolve_adapter` unwraps to
+    `base_model` itself).
+
+    What it knows that BERT's adapter did not:
+
+    - **Grouped-query attention.** Query rows hold `num_heads * head_dim`,
+      key/value rows `num_kv_heads * head_dim`, and the two counts are read
+      off the projections' own shapes divided by the attention module's
+      `head_dim`. `set_attention_heads` also rewrites the module's
+      `num_key_value_groups`, the one attribute HuggingFace's forward pass
+      (`repeat_kv`) still trusts; everything else is inferred from tensor
+      shapes (`view(..., -1, head_dim)`).
+    - **A non-square output projection.** `o_proj` takes `num_heads *
+      head_dim` inputs, which is not `hidden_size` for some checkpoints
+      (e.g. Qwen3-0.6B).
+    - **A gated FFN**, via `GatedFFNLayerAdapter`. Calibration hooks the
+      *input* of `down_proj`, the only place the post-activation hidden
+      state exists.
+
+    `model.config.num_attention_heads` / `num_key_value_heads` are left
+    alone, as `BertLayerAdapter` leaves BERT's: they describe one number
+    for the whole model, and a pruned model has a different count per
+    layer. The pruned model therefore runs, but cannot be reloaded with
+    `from_pretrained` from its config alone.
+    """
+
+    def __init__(self, model):
+        self.model = model
+
+    def _layer(self, layer_idx: int):
+        return self.model.layers[layer_idx]
+
+    def _head_dim(self, layer_idx: int) -> int:
+        attn = self._layer(layer_idx).self_attn
+        head_dim = getattr(attn, "head_dim", None)
+        if head_dim is None:
+            config = self.model.config
+            head_dim = getattr(config, "head_dim", None) or (
+                config.hidden_size // config.num_attention_heads
+            )
+        return head_dim
+
+    def num_layers(self) -> int:
+        return len(self.model.layers)
+
+    def num_attention_heads(self, layer_idx: int) -> int:
+        return self._layer(layer_idx).self_attn.q_proj.out_features // self._head_dim(layer_idx)
+
+    def num_key_value_heads(self, layer_idx: int) -> int:
+        return self._layer(layer_idx).self_attn.k_proj.out_features // self._head_dim(layer_idx)
+
+    def get_attention_heads(self, layer_idx: int):
+        attn = self._layer(layer_idx).self_attn
+        return attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj
+
+    def set_attention_heads(self, layer_idx: int, query: nn.Linear, key: nn.Linear,
+                            value: nn.Linear, output: nn.Linear, num_heads: int,
+                            num_kv_heads: int = None) -> None:
+        attn = self._layer(layer_idx).self_attn
+        head_dim = self._head_dim(layer_idx)
+        num_kv_heads = num_heads if num_kv_heads is None else num_kv_heads
+        if query.out_features != num_heads * head_dim:
+            raise ValueError(
+                f"query projection has {query.out_features} outputs, but {num_heads} heads of "
+                f"size {head_dim} need {num_heads * head_dim}. Heads can be removed, but head_dim "
+                "cannot change."
+            )
+        if key.out_features != num_kv_heads * head_dim or value.out_features != key.out_features:
+            raise ValueError(
+                f"key/value projections have {key.out_features}/{value.out_features} outputs, but "
+                f"{num_kv_heads} key/value heads of size {head_dim} need {num_kv_heads * head_dim}."
+            )
+        if num_heads % num_kv_heads:
+            raise ValueError(
+                f"{num_heads} query heads cannot share {num_kv_heads} key/value heads evenly."
+            )
+        attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj = query, key, value, output
+        attn.num_key_value_groups = num_heads // num_kv_heads
+        # Older HuggingFace versions also cache the counts on the module.
+        for name, count in (("num_heads", num_heads), ("num_attention_heads", num_heads),
+                            ("num_key_value_heads", num_kv_heads)):
+            if hasattr(attn, name):
+                setattr(attn, name, count)
+
+    def get_gated_ffn(self, layer_idx: int):
+        mlp = self._layer(layer_idx).mlp
+        return mlp.gate_proj, mlp.up_proj, mlp.down_proj
+
+    def set_gated_ffn(self, layer_idx: int, gate: nn.Linear, up: nn.Linear,
+                      down: nn.Linear) -> None:
+        mlp = self._layer(layer_idx).mlp
+        mlp.gate_proj, mlp.up_proj, mlp.down_proj = gate, up, down
+        if hasattr(mlp, "intermediate_size"):
+            mlp.intermediate_size = gate.out_features
+
+    def get_activation_module(self, layer_idx: int) -> nn.Module:
+        raise NotImplementedError(
+            "A gated FFN's post-activation hidden state is not the output of any module; "
+            "it is the input of `mlp.down_proj`. Use get_activation_site(), which hooks that."
+        )
+
+    def get_activation_site(self, layer_idx: int):
+        return self._layer(layer_idx).mlp.down_proj, True
+
+
+class LlamaLayerAdapter(DecoderLayerAdapter):
+    """`DecoderLayerAdapter` under the name most people look for. Llama,
+    Mistral and Qwen2 share this layout, so nothing here is Llama-specific."""
+
+
+class Qwen3LayerAdapter(DecoderLayerAdapter):
+    """`DecoderLayerAdapter` for Qwen3, whose attention adds an RMSNorm on
+    each query and key head (`q_norm`, `k_norm`).
+
+    Those norms have `head_dim` weights, shared by every head of the layer.
+    Removing whole heads therefore leaves them untouched, and this adapter
+    checks that: if a norm's size is not `head_dim`, the layer is not laid
+    out the way head removal assumes, and it refuses rather than prune
+    silently wrong. (Pruning *inside* a head would have to slice them, and
+    also keep RoPE's rotated pairs together; that is not supported.)
+    """
+
+    def set_attention_heads(self, layer_idx: int, query, key, value, output, num_heads: int,
+                            num_kv_heads: int = None) -> None:
+        attn = self._layer(layer_idx).self_attn
+        head_dim = self._head_dim(layer_idx)
+        for name in ("q_norm", "k_norm"):
+            norm = getattr(attn, name, None)
+            if norm is not None and norm.weight.shape[-1] != head_dim:
+                raise ValueError(
+                    f"{name} has {norm.weight.shape[-1]} weights but head_dim is {head_dim}; "
+                    "removing whole heads is only valid when the norm is per-head-dim."
+                )
+        super().set_attention_heads(layer_idx, query, key, value, output, num_heads, num_kv_heads)
+
+
+def _has_decoder_layout(model) -> bool:
+    layers = getattr(model, "layers", None)
+    if layers is None or not hasattr(layers, "__len__") or len(layers) == 0:
+        return False
+    layer = layers[0]
+    attn, mlp = getattr(layer, "self_attn", None), getattr(layer, "mlp", None)
+    return (
+        attn is not None and mlp is not None
+        and all(hasattr(attn, n) for n in ("q_proj", "k_proj", "v_proj", "o_proj"))
+        and all(hasattr(mlp, n) for n in ("gate_proj", "up_proj", "down_proj"))
+    )
+
+
+def _decoder_adapter_for(model):
+    attn = model.layers[0].self_attn
+    if hasattr(attn, "q_norm") and hasattr(attn, "k_norm"):
+        return Qwen3LayerAdapter(model)
+    return LlamaLayerAdapter(model)
+
+
 def _has_bert_layout(model) -> bool:
     encoder = getattr(model, "encoder", None)
     return encoder is not None and hasattr(encoder, "layer")
 
 
 # (matches(model) -> bool, factory(model) -> adapter), consulted in order.
-_ADAPTER_REGISTRY = [(_has_bert_layout, BertLayerAdapter)]
+_ADAPTER_REGISTRY = [(_has_decoder_layout, _decoder_adapter_for),
+                     (_has_bert_layout, BertLayerAdapter)]
 
 
 def register_adapter(matches, factory):

@@ -57,26 +57,39 @@ class _FFNStructure(PrunableStructure):
         self.compensate_bias = compensate_bias
 
     def context(self, layer_idx):
+        stats = self.stats_by_layer.get(layer_idx)
+        cross = self.cross_moments_by_layer.get(layer_idx)
+        if self.adapter.is_gated:
+            gate, up, down = self.adapter.get_gated_ffn(layer_idx)
+            return FFNContext.from_gated_layers(
+                gate, up, down, stats=stats, layer_index=layer_idx, cross_moments=cross,
+            )
         intermediate, output = self.adapter.get_ffn(layer_idx)
         return FFNContext.from_layers(
-            intermediate, output, stats=self.stats_by_layer.get(layer_idx), layer_index=layer_idx,
-            cross_moments=self.cross_moments_by_layer.get(layer_idx),
+            intermediate, output, stats=stats, layer_index=layer_idx, cross_moments=cross,
         )
 
     def prune_with(self, layer_idx, selector):
         return self._apply(layer_idx, selector.select(self.context(layer_idx)))
 
     def prune_to(self, layer_idx, keep):
-        num_neurons = self.adapter.get_ffn(layer_idx)[0].weight.shape[0]
-        return self._apply(layer_idx, Selection.of(keep, num_neurons=num_neurons))
+        first = self.adapter.get_gated_ffn(layer_idx)[0] if self.adapter.is_gated \
+            else self.adapter.get_ffn(layer_idx)[0]
+        return self._apply(layer_idx, Selection.of(keep, num_neurons=first.weight.shape[0]))
 
     def _apply(self, layer_idx, selection):
-        intermediate, output = self.adapter.get_ffn(layer_idx)
-        new_intermediate, new_output = self.surgeon.resize(
-            intermediate, output, selection, stats=self.stats_by_layer.get(layer_idx),
-            compensate_bias=self.compensate_bias,
-        )
-        self.adapter.set_ffn(layer_idx, new_intermediate, new_output)
+        stats = self.stats_by_layer.get(layer_idx)
+        if self.adapter.is_gated:
+            gate, up, down = self.adapter.get_gated_ffn(layer_idx)
+            self.adapter.set_gated_ffn(layer_idx, *self.surgeon.resize_gated(
+                gate, up, down, selection, stats=stats, compensate_bias=self.compensate_bias,
+            ))
+        else:
+            intermediate, output = self.adapter.get_ffn(layer_idx)
+            new_intermediate, new_output = self.surgeon.resize(
+                intermediate, output, selection, stats=stats, compensate_bias=self.compensate_bias,
+            )
+            self.adapter.set_ffn(layer_idx, new_intermediate, new_output)
         return len(selection.keep_indices)
 
 
@@ -102,8 +115,25 @@ class _HeadStructure(PrunableStructure):
             query, key, value, output, self.adapter.num_attention_heads(layer_idx),
             stats=self.stats_by_layer.get(layer_idx),
             gradient_importance=self.gradient_importance_by_layer.get(layer_idx),
-            layer_index=layer_idx,
+            layer_index=layer_idx, num_kv_heads=self._kv_heads(layer_idx),
         )
+
+    def validate_global(self, layer_indices):
+        grouped = [i for i in layer_indices if self._kv_heads(i) is not None]
+        if grouped:
+            raise ValueError(
+                f"allocation='global' ranks heads one by one, but layer(s) {grouped[:5]} use "
+                "grouped-query attention, where the surviving query heads must stay evenly "
+                "spread over the surviving key/value heads. Use allocation='uniform' with a "
+                "`GQAHeadSelector` wrapping your scoring selector."
+            )
+
+    def _kv_heads(self, layer_idx):
+        """The layer's key/value head count, or None for multi-head attention
+        (so a `HeadContext` for an ordinary layer is exactly what it was)."""
+        num_heads = self.adapter.num_attention_heads(layer_idx)
+        kv_heads = self.adapter.num_key_value_heads(layer_idx)
+        return None if kv_heads == num_heads else kv_heads
 
     def prune_with(self, layer_idx, selector):
         return self.prune_to(layer_idx, selector.select(self.context(layer_idx)))
@@ -115,12 +145,28 @@ class _HeadStructure(PrunableStructure):
 
     def drop(self, layer_idx, head_indices):
         query, key, value, output = self.adapter.get_attention_heads(layer_idx)
-        new_query, new_key, new_value, new_output, new_num_heads = self.surgeon.resize(
-            query, key, value, output, self.adapter.num_attention_heads(layer_idx), head_indices,
-            stats=self.stats_by_layer.get(layer_idx), compensate_bias=self.compensate_bias,
-        )
+        num_heads = self.adapter.num_attention_heads(layer_idx)
+        kv_heads = self._kv_heads(layer_idx)
+        stats = self.stats_by_layer.get(layer_idx)
+        if kv_heads is None:
+            # Multi-head attention: the original call, so a custom surgeon or
+            # adapter written against it keeps working.
+            new_query, new_key, new_value, new_output, new_num_heads = self.surgeon.resize(
+                query, key, value, output, num_heads, head_indices,
+                stats=stats, compensate_bias=self.compensate_bias,
+            )
+            self.adapter.set_attention_heads(
+                layer_idx, new_query, new_key, new_value, new_output, new_num_heads
+            )
+            return new_num_heads
+        new_query, new_key, new_value, new_output, new_num_heads, new_kv_heads = \
+            self.surgeon.resize_grouped(
+                query, key, value, output, num_heads, kv_heads, head_indices,
+                stats=stats, compensate_bias=self.compensate_bias,
+            )
         self.adapter.set_attention_heads(
-            layer_idx, new_query, new_key, new_value, new_output, new_num_heads
+            layer_idx, new_query, new_key, new_value, new_output, new_num_heads,
+            num_kv_heads=new_kv_heads,
         )
         return new_num_heads
 

@@ -10,6 +10,13 @@ Inversion) and the mechanics themselves are written exactly once.
 Beyond slicing, the surgeon can apply two corrections that make a cut
 cost less accuracy than a naive delete:
 
+A **gated** FFN (`down(act(gate(x)) * up(x))`, the SwiGLU block of Llama,
+Mistral and Qwen) is the same cut with one more input matrix: neuron `i` is
+row `i` of `gate` *and* of `up`, and column `i` of `down`, so
+`resize_gated` slices all three with the one `Selection`. Merging and bias
+compensation carry over unchanged -- both act on the down projection's
+columns, which are the only place the hidden state is consumed.
+
 - **Merging** -- fold a removed neuron's output column into a surviving
   one (`Selection.merge_map`), so a redundant neuron's contribution is
   transferred rather than dropped.
@@ -39,6 +46,30 @@ class FFNSurgeon:
         required only when `compensate_bias` is true or the selection
         carries merges whose scales were derived from calibration.
         """
+        (new_intermediate,), new_output = self._resize([intermediate], output, selection, stats,
+                                                       compensate_bias)
+        return new_intermediate, new_output
+
+    def resize_gated(self, gate: nn.Linear, up: nn.Linear, down: nn.Linear, selection,
+                     stats=None, compensate_bias: bool = False):
+        """Return a new `(gate, up, down)` triple with only the selected
+        neurons: rows of `gate` and `up`, columns of `down`. Arguments are
+        as in `resize`; `stats` are the layer's calibration stats of the
+        hidden state `act(gate(x)) * up(x)` (what `down` consumes).
+        """
+        if gate.weight.shape != up.weight.shape:
+            raise ValueError(
+                f"gate {tuple(gate.weight.shape)} and up {tuple(up.weight.shape)} must have the "
+                "same shape: they are the two inputs multiplied elementwise."
+            )
+        (new_gate, new_up), new_down = self._resize([gate, up], down, selection, stats,
+                                                    compensate_bias)
+        return new_gate, new_up, new_down
+
+    def _resize(self, inputs, output: nn.Linear, selection, stats, compensate_bias):
+        """Slice every Linear in `inputs` (rows) and `output` (columns) by
+        one selection; the shared body of `resize` and `resize_gated`."""
+        intermediate = inputs[0]
         selection = self._checked_selection(intermediate, output, selection)
         num_neurons = intermediate.weight.shape[0]
         merge_map = selection.merge_map or {}
@@ -51,15 +82,16 @@ class FFNSurgeon:
                 output.weight.data, stats, selection.keep_indices, merge_map, num_neurons
             ).to(out_bias.dtype)
 
-        keep_in = torch.as_tensor(selection.keep_indices, dtype=torch.long,
-                                  device=intermediate.weight.device)
-        keep_out = keep_in.to(output.weight.device)
-        new_intermediate = rebuild_linear(
-            intermediate, intermediate.weight.data[keep_in],
-            None if intermediate.bias is None else intermediate.bias.data[keep_in],
-        )
-        new_output = rebuild_linear(output, out_weight[:, keep_out], out_bias)
-        return new_intermediate, new_output
+        keep = torch.as_tensor(selection.keep_indices, dtype=torch.long)
+        new_inputs = []
+        for linear in inputs:
+            keep_rows = keep.to(linear.weight.device)  # layers may sit on different devices
+            new_inputs.append(rebuild_linear(
+                linear, linear.weight.data[keep_rows],
+                None if linear.bias is None else linear.bias.data[keep_rows],
+            ))
+        new_output = rebuild_linear(output, out_weight[:, keep.to(output.weight.device)], out_bias)
+        return new_inputs, new_output
 
     @staticmethod
     def _checked_selection(intermediate, output, selection) -> Selection:

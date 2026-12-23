@@ -21,7 +21,7 @@ def model_device(model) -> torch.device:
     device = getattr(model, "device", None)
     if device is not None:
         return device
-    return next(model.parameters()).device
+    return next(model.parameters(), torch.empty(0)).device  # a parameterless model is on the CPU
 
 
 def flatten_tokens(tensor: torch.Tensor, mask) -> torch.Tensor:
@@ -38,6 +38,25 @@ def flatten_tokens(tensor: torch.Tensor, mask) -> torch.Tensor:
     if mask is not None:
         rows = rows[mask.reshape(-1).to(torch.bool)]
     return rows
+
+
+def activation_registration(adapter, layer_idx: int, hook):
+    """A `run_hooked` registration that feeds `hook(module, inputs, tensor)`
+    the layer's post-activation FFN hidden state, wherever the model keeps it.
+
+    BERT's hidden state is a module's *output*; a gated FFN's is the *input*
+    of its down projection (see `FFNLayerAdapter.get_activation_site`). One
+    place decides which, so every measurement that reads the hidden state
+    treats both layouts alike.
+    """
+    module, pre = adapter.get_activation_site(layer_idx)
+    if not pre:
+        return module, hook, False
+
+    def pre_hook(mod, args):
+        hook(mod, args, args[0])  # a pre-hook must return None; `hook` returns nothing
+
+    return module, pre_hook, True
 
 
 def run_hooked(model, batches, registrations, state, max_batches=None, step=None):

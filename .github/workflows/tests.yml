@@ -37,5 +37,6 @@ jobs:
           python experiments/06_generic_pruning.py --smoke
           python experiments/07_quantization.py
           python experiments/08_transformer_techniques.py --smoke
+          python experiments/09_llm_prune.py --smoke
           python experiments/research/run_study.py --smoke --variants all --work-dir /tmp/study_smoke
           python experiments/research/summarize.py /tmp/study_smoke/results.jsonl --include-smoke --plot

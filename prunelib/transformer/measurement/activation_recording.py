@@ -15,7 +15,7 @@ that keeps every bit that matters at a quarter of float32's footprint.
 """
 import torch
 
-from .hooks import flatten_tokens, run_hooked
+from .hooks import activation_registration, flatten_tokens, run_hooked
 from ..models.adapters import resolve_adapter
 
 
@@ -56,7 +56,6 @@ class ActivationRecorder:
         HuggingFace collator), so a caller can reuse the exact batching
         their evaluation uses.
         """
-        module = self.adapter.get_activation_module(layer_idx)
         recorded = []
         state = {"mask": None}
 
@@ -68,7 +67,8 @@ class ActivationRecorder:
             fired = flatten_tokens(output, state["mask"]) > threshold
             recorded.append(fired.to(torch.bool).cpu())
 
-        run_hooked(self.model, batches, [(module, hook, False)], state)
+        run_hooked(self.model, batches, [activation_registration(self.adapter, layer_idx, hook)],
+                   state)
 
         if not recorded:
             raise ValueError("Nothing was recorded -- `texts`/`batches` was empty.")

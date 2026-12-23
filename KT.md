@@ -70,7 +70,7 @@ prunelib/
     registry.py   (98 lines)   Registry (name or type -> implementation) + resolve_by_type
                                (class -> entry, via the MRO): the shared extension
                                mechanism every pluggable part below uses
-    saliency.py   (177 lines)  Max-k / L1 / L2 / random scoring, single dispatch,
+    saliency.py   (197 lines)  Max-k / L1 / L2 / random scoring, single dispatch,
                                any [out, in, *kernel] weight (Linear, Conv1d/2d/3d),
                                a scorer's answer checked (one score per output
                                channel); SALIENCY_METHODS registry
@@ -123,33 +123,49 @@ prunelib/
     vgg.py        (207 lines)  VGG wiring: build_vgg16, prune_vgg_layer, mask_vgg_layer, compress_masked_vgg
                                (every conv layer, including the last -> classifier[0];
                                only build_vgg16 needs torchvision)
-    scanners.py   (67 lines)   Pairwise distance matrix + co-activation scanning
+    scanners.py   (91 lines)   Pairwise distance matrix + co-activation scanning
     evaluate.py   (87 lines)   Parameter counts, measured latency, estimated size at a bit-width
     transformer/  model-level Transformer pruning, merged from transformer_pruning
                   (section 4). Layered, lowest first -- each may import only
                   the ones above it, and any of them may import core prunelib:
-        models/       adapters (BERT/RoBERTa layout, resolve_adapter), discover_layers
-        measurement/  hooks, FFNCalibrator, HeadCalibrator, ActivationRecorder
-        analysis/     scorers, NetworkSaliencyScanner, OV-circuit math,
-                      JaccardTwinFinder, kmeans_assign
-        selection/    FFNContext/HeadContext/Selection, budget rule, FFN + head selectors
-        surgery/      rebuild_linear, FFNSurgeon, AttentionSurgeon
-        pipeline/     allocation strategies, prune_* entry points
+        models/       adapters.py (adapter interfaces, BertLayerAdapter, DecoderLayerAdapter
+                      / LlamaLayerAdapter / Qwen3LayerAdapter, registry, resolve_adapter),
+                      layers.py (discover_layers)
+        measurement/  hooks.py, ffn_calibration.py (FFNCalibrator),
+                      head_calibration.py (HeadCalibrator),
+                      activation_recording.py (ActivationRecorder),
+                      perplexity.py (perplexity, calibration_batches, load_text),
+                      zero_shot.py (zero_shot_eval, lm-evaluation-harness wrapper)
+        analysis/     scoring.py (scorers), network_scanner.py, head_analysis.py
+                      (OV-circuit math, AttentionHeadAnalyzer), redundancy.py
+                      (JaccardTwinFinder), clustering.py (kmeans_assign)
+        selection/    context.py (FFNContext/HeadContext/Selection), budget.py
+                      (keep_count, round_to_multiple), ffn_selectors.py,
+                      head_selectors.py (incl. GQAHeadSelector),
+                      baselines.py (random / magnitude / fluctuation + the
+                      FFN_BASELINES / HEAD_BASELINES registries)
+        surgery/      linear_ops.py (rebuild_linear), ffn_surgery.py (FFNSurgeon),
+                      attention_surgery.py (AttentionSurgeon)
+        pipeline/     allocation.py (strategies), workflow.py (prune_* entry points),
+                      recipe.py (prune_llm: heads then FFN, criteria by name)
 experiments/
-    00_demo.py                 (73 lines)  full pipeline, seconds, no dependencies beyond torch
-    01_vgg_cifar10_sweep.py   (183 lines)  VGG16/CIFAR-10 — three run modes, see section 4 (experiments/)
-    02_bert_sst2_sweep.py      (74 lines)  BERT FFN pruning
-    03_head_redundancy.py     (108 lines)  attention head distance scan + K-Means head pruning
-    04_coactivation.py         (44 lines)  synthetic co-activation demo
-    05_ordering.py             (65 lines)  does the CNN ordering result transfer?
-    06_generic_pruning.py     (130 lines)  DependencyGraph on a real ResNet-18
-    07_quantization.py         (89 lines)  prune_model() + all three quantization methods, one pipeline
+    00_demo.py                 (76 lines)  full pipeline, seconds, no dependencies beyond torch
+    01_vgg_cifar10_sweep.py   (223 lines)  VGG16/CIFAR-10 — three run modes, see section 4 (experiments/)
+    02_bert_sst2_sweep.py      (76 lines)  BERT FFN pruning
+    03_head_redundancy.py     (110 lines)  attention head distance scan + K-Means head pruning
+    04_coactivation.py         (52 lines)  synthetic co-activation demo
+    05_ordering.py             (67 lines)  does the CNN ordering result transfer?
+    06_generic_pruning.py     (133 lines)  DependencyGraph on a real ResNet-18
+    07_quantization.py         (95 lines)  prune_model() + all three quantization methods, one pipeline
     08_transformer_techniques.py  prunelib.transformer end to end: calibrated global
                                   head + FFN pruning with bias compensation, twin merge
+    09_llm_prune.py               prune a Llama/Qwen decoder (prune_llm), WikiText-2 perplexity
+                                  before/after, params, optional latency; --smoke needs no download
     research/                     the GLUE pruning study for the paper (section 4):
         glue.py, variants.py,     data/metrics/Trainer, the 23 named conditions,
         run_study.py, summarize.py  resumable runner, mean ± std tables + plots
 notebooks/
+    run_on_colab_kaggle.ipynb          setup, GPU tests, smoke runs and the VGG16/CIFAR-10 sweep (section 8)
     pruning_study_kaggle_colab.ipynb   runs research/ on Kaggle or Colab
 docs/
     RUNNING_EXPERIMENTS.md        how to run the study and what to report
@@ -161,11 +177,13 @@ archive/
                              not a live alternative. Moved under archive/
                              2026-09-21. See LEGACY_PIPELINE_MIGRATION.md.
 tests/          191 core tests, one per historical defect or behavior
-    transformer/  199 tests for prunelib.transformer, against a BERT-shaped stub
-                  model (no HuggingFace needed); 3 tests in all need a CUDA device
+    transformer/  364 tests for prunelib.transformer, against BERT- and Llama-shaped
+                  stubs (no download; 20 of them build tiny random-weight
+                  HuggingFace Llama/Qwen3 models from a config). 3 tests in the whole suite need CUDA
+                  (2 in tests/test_graph.py, 1 here); 555 tests in total
 ```
 
-Total: ~7,400 lines across `prunelib/`, `experiments/` and `tests/` (excluding `archive/`). Small on purpose — every module does one thing.
+Total: ~14,700 lines across `prunelib/` (~6,700), `experiments/` (~2,000) and `tests/` (~6,000), excluding `archive/` (checked 2026-12-23 with `wc -l`; the per-file counts above drift as code changes, so re-run `wc -l` before relying on one). Every module does one thing.
 
 ## 3. Design decisions, and the defect each one prevents
 
@@ -712,9 +730,10 @@ set names `device="cpu"` itself, so the policy holds under
 
 ### `prunelib/transformer/`
 
-Merged 2026-11-12 from the standalone `transformer_pruning` repo (its own
-`docs/KNOWLEDGE_TRANSFER.md` is the long-form reference for this subpackage;
-this section is the map). Where core `prunelib` is stateless
+Merged 2026-11-12 from the standalone `transformer_pruning` repo (that repo's own
+`docs/KNOWLEDGE_TRANSFER.md` was the long-form reference for this subpackage, but it
+was **not carried over** -- `docs/` here holds only `RUNNING_EXPERIMENTS.md` -- so
+this section and the module docstrings are the only map in this repo). Where core `prunelib` is stateless
 tensor-in/tensor-out, this works on a live model. Import everything from
 `prunelib.transformer`; the subpackages are internal layout.
 
@@ -724,7 +743,11 @@ interface:
 - **Reaching into a model — `models/`.** `FFNLayerAdapter` (get/set an FFN
   pair) and `AttentionLayerAdapter` (get/set the Q/K/V/O quartet, per-layer
   head count) are split because no consumer needs both. `BertLayerAdapter`
-  covers BERT and RoBERTa. Nothing names it directly: every consumer calls
+  covers BERT and RoBERTa; `DecoderLayerAdapter` (aliases `LlamaLayerAdapter`,
+  `Qwen3LayerAdapter`) covers Llama/Mistral/Qwen-style decoders: grouped-query
+  attention (`num_key_value_heads`, `set_attention_heads(..., num_kv_heads=)`) and a
+  gated FFN (`GatedFFNLayerAdapter.get_gated_ffn`). The registry tries the decoder
+  layout first, so `LlamaForCausalLM` resolves through its `base_model`. Nothing names it directly: every consumer calls
   `resolve_adapter(model)`, which consults a registry (`register_adapter`)
   and unwraps HF task models via `base_model`, so a
   `BertForSequenceClassification` can be passed anywhere.
@@ -743,11 +766,17 @@ interface:
   `ActivationAwareSelector`, `TwinRedundancySelector`,
   `WeightClusterRedundancySelector`. Head criteria: `RedundantHeadSelector`,
   `OVNormHeadSelector`, `ActivationAwareHeadSelector`,
-  `GradientHeadSelector`. FFN selectors return a `Selection` (keep list
-  plus optional `merge_map`).
+  `GradientHeadSelector`. For grouped-query layers wrap a scoring head selector in
+  `GQAHeadSelector`, which keeps the same number of query heads in every
+  surviving key/value group (a plain top-k does not, and the cut is then refused).
+  `HeadContext` carries `num_kv_heads`; OV scores pair each query head with the
+  value block it actually reads (`expand_kv_heads`). A gated FFN's context
+  concatenates `[W_gate | W_up]` as the neuron's input weights. FFN selectors return
+  a `Selection` (keep list plus optional `merge_map`).
 - **Cutting — `surgery/`.** `FFNSurgeon` slices, folds merges and applies
-  bias compensation. `AttentionSurgeon` removes whole heads and can also
-  compensate. It can't merge, because two heads that attend alike can still
+  bias compensation (`resize_gated` does the same for gate/up/down). `AttentionSurgeon` removes whole heads and can also
+  compensate (`resize_grouped` for grouped-query layers, dropping the key/value
+  heads whose whole group is gone). It can't merge, because two heads that attend alike can still
   read and write different subspaces.
 - **Orchestrating — `pipeline/`.** `prune_ffn_layer` /
   `prune_attention_layer` act on one layer; `prune_model_ffn` /
@@ -816,6 +845,17 @@ The three tiers:
 If you add a new experiment that touches a real pretrained model, follow
 this same three-tier pattern rather than inventing a new one.
 
+`09_llm_prune.py` prunes a decoder-only LLM and reports WikiText-2
+perplexity, parameters and (with `--latency`) a timed forward pass, appending a
+row to a CSV (`--out`). `--smoke` builds a random tiny Qwen3 and a random
+token stream (no download; CI runs it). Without it the script downloads
+`--model` (default `Qwen/Qwen3-0.6B`) and WikiText-2 (`pip install -e
+".[llm-experiments]"`). Each row records the cut that was *asked for* and the cut
+that was *realized* (`head_percent_realized`, `ffn_percent_realized`): with
+grouped-query heads those differ, and `GQAHeadSelector` warns when they do. All
+numbers are one-shot (no fine-tuning); use the same `--seq-len` and
+`--max-windows` for every row you compare.
+
 `08_transformer_techniques.py --smoke` runs the `prunelib.transformer`
 pipeline on a random-init `BertForSequenceClassification`: global
 gradient-ranked head pruning, re-calibration, global activation-aware FFN
@@ -869,9 +909,10 @@ defect-named test even if you refactor the code it guards, unless you're
 certain the refactor makes the bug class structurally impossible (as, e.g.,
 switching to `torch.topk` made D2 impossible to reintroduce even accidentally).
 
-Run everything: `PYTHONPATH=. pytest tests/ -v` (178 tests, two of which
-need a CUDA device and are skipped without one; ~40-45s total on
-CPU; the pure-`prunelib` tests alone (including `test_graph.py`,
+Run everything: `PYTHONPATH=. pytest tests/ -v` (555 tests: 191 core, 364 under
+`tests/transformer/`; three of them need a CUDA device and are skipped without
+one, two in `test_graph.py` and one in `test_transformer_clustering.py`; ~40-45s
+total on CPU; the pure-`prunelib` tests alone (including `test_graph.py`,
 `test_quantization.py`, and `test_evaluate.py`, none of which need
 `torchvision`/`transformers`) are still ~2-3s, the rest is the handful
 of tests that build a real `torchvision.vgg16` or a real HF BERT model).
@@ -972,7 +1013,7 @@ correct public implementation. Current state, honestly:
   laptop was thought to have no GPU, but it has a GTX 1650 (4 GB, sm_75);
   only `venv/`'s `torch` was a CPU build. `venv-cuda/` (torch
   2.14.0+cu132, same versions otherwise) runs it. Both CUDA tests pass,
-  the whole suite passes there (178, none skipped), and every experiment
+  the whole suite passes there (178 tests at that time, before `prunelib.transformer` was merged; none skipped), and every experiment
   now takes `--device` (default `cuda` when available). Each prints the same
   channel counts, params and scores on `cuda` as on `cpu`, except `04`'s
   two-decimal firing rates, where float32 rounding flips an exact .5.
@@ -1010,14 +1051,84 @@ correct public implementation. Current state, honestly:
   cite a specific post-quantization accuracy number from this codebase
   either, for the same reason.
 
-- **No `prunelib.transformer` criterion has a reproduced accuracy number in
-  this repo yet** — the harness exists (`experiments/research/`), but it
+- **First real-checkpoint observations exist, but they are small and preliminary.**
+  `experiments/09_llm_prune.py` on `Qwen/Qwen3-0.6B` (fp32, CPU, WikiText-2 test,
+  16 windows of 512 tokens, one seed, **no fine-tuning**; dense perplexity 34.23) pruned
+  25% of every layer's FFN neurons (`--ffn-percent 25 --round-to-multiple 64`):
+  activation-aware (`‖W_out[:,i]‖·E|a_i|`) **48.1**, random **153.6**, in/out weight norm
+  **9,987,018.8**. The weight-only criteria are *worse than random* here, and
+  a check shows why: in/out norm drops 8-10 of each layer's 10 most active neurons in
+  nearly every layer, removing 21-52% of the activation-weighted importance against
+  7-20% for the activation criterion. A 4-window sweep ordered the others the same way
+  (FLAP-style fluctuation 153, magnitude 18,403) and showed 50% head pruning is
+  catastrophic for every criterion on this model (perplexity 2e4 to 2e6). Treat all of
+  it as a pipeline sanity check and a hypothesis, not a result: one small model, one
+  seed, a small evaluation, no confidence intervals, no recovery training, and weight-
+  based criteria were not tuned.
+- **No `prunelib.transformer` criterion has a reproduced accuracy number at
+  BERT-base scale in this repo yet** — the harness exists (`experiments/research/`), but it
   hasn't been run at BERT-base scale. The mechanics are tested (and the source repo reports a check
   against a real transformers `BertForSequenceClassification` where pruned
   logits matched zero-gating the same heads to 1e-8 -- not re-run here),
   but nothing here has been fine-tuned → pruned → healed at publishable
   scale. Don't cite a criterion comparison from this repo until
   `docs/RUNNING_EXPERIMENTS.md`'s staged plan has produced it.
+- **Decoder-only LLM support (Llama, Mistral, Qwen2/3) is new and only tested
+  on tiny random-weight models.** `DecoderLayerAdapter` (aliases
+  `LlamaLayerAdapter`, `Qwen3LayerAdapter`) plus `GatedFFNLayerAdapter`,
+  `AttentionSurgeon.resize_grouped`, `FFNSurgeon.resize_gated` and
+  `GQAHeadSelector` handle grouped-query attention and the SwiGLU FFN. Pruned
+  output matches zero-ablation of the original on real HuggingFace Llama and
+  Qwen3 classes, under eager and sdpa attention, and `generate()` with a KV
+  cache runs (`tests/transformer/test_hf_decoders.py`). Nothing has been run on
+  a real checkpoint, let alone 8B. Known limits:
+  - **`allocation="global"` is refused for grouped layers.** It ranks heads one
+    by one, which cannot keep the surviving query heads evenly spread over the
+    surviving key/value heads. Use `"uniform"` with `GQAHeadSelector(scorer)`
+    (`granularity="within_group"` keeps every key/value head; `"group"` removes
+    whole groups and shrinks the KV cache; each key/value head count is a step,
+    e.g. 12.5% for 8).
+  - **No bias compensation for Llama/Qwen blocks**, since they have no
+    `down_proj` / `o_proj` bias to fold the mean into (Qwen2's attention does
+    have one). `compensate_bias=True` raises and says so.
+  - **`model.config` is not updated** (`num_attention_heads`,
+    `num_key_value_heads`, `intermediate_size` stay the original), because a
+    pruned model has a different count per layer. It runs, but cannot be
+    saved and reloaded with `from_pretrained` from its config; keep the
+    `state_dict` plus the per-layer shapes, or write a loader.
+  - **Whole heads only.** Pruning inside `head_dim` is unsupported (Qwen3's
+    `q_norm`/`k_norm` and RoPE's rotated pairs would need slicing too);
+    `Qwen3LayerAdapter` refuses a layer whose norms are not `head_dim` wide.
+  - **Grouped-query head cuts are coarse.** With a group size of 2 (Qwen3-0.6B: 16
+    query heads, 8 key/value heads) only 0% and 50% are reachable with
+    `within_group`; a request for 25% silently became 0% before the warning existed.
+    `GQAHeadSelector` now warns when the realized cut misses the request by more than
+    5 points, and `09_llm_prune.py` records `head_percent_realized` next to the request.
+  - **`FluctuationNeuronSelector` is FLAP's metric written from the paper's formula,**
+    not checked against the authors' code, and without FLAP's adaptive per-layer budget.
+  - **`zero_shot_eval` is tested only against a stand-in for lm-evaluation-harness's
+    0.4 interface**, never the real package.
+  - **`round_to_multiple` is applied per layer**, so under `allocation="global"` the
+    model-wide total lands within `multiple/2` units per layer of the budget, not on it.
+  - **Calibration still runs whole-model forwards**, so a model that does not fit
+    on the available device(s) cannot be calibrated; a layer-by-layer path does
+    not exist yet.
+  - **Firing-pattern tools assume a positive-means-fired activation.**
+    `ActivationRecorder` and `TwinRedundancySelector` threshold at `> 0`, which
+    is meaningful for GELU/ReLU but not for `silu(gate) * up`, whose sign is
+    arbitrary. For gated blocks use the calibration-statistics criteria
+    (`ActivationAwareSelector`, `InOutNormSelector`).
+  - Do not assume `torch.fx` fills any gap: `graph.py`'s docstring warns that
+    some HuggingFace forward passes don't trace, and the transformer package
+    deliberately doesn't use FX. The fx-based `DependencyGraph` is the CNN path.
+- **Quantization is simulated and per-tensor, and no integer kernel runs.**
+  `quantization.py` applies the precision loss and casts back (or returns an
+  `Int8Tensor` to dequantize). There is no per-channel INT8, no activation
+  calibration and no INT8/INT4 GEMM, so it measures accuracy effects, not speed.
+  `evaluate.measure_latency` times eager PyTorch. Tile-aligned widths are now
+  possible (`round_to_multiple=8|64` on the FFN selectors, see
+  `selection/budget.py`), but nothing has yet measured whether alignment speeds up
+  a forward pass, and a quantized-kernel speedup needs a real INT8/INT4 backend.
 - **Two definitions of "Max-k on a Linear layer" coexist.** Core `"max_k"`
   treats a Linear weight as a 1x1 conv (top-k over each input's one-tap
   kernel), so on an FFN it equals L1. `prunelib.transformer.TopKMagnitudeScorer(k)`
@@ -1172,12 +1283,13 @@ to add or fix a CNN pruning criterion, you probably want
 git clone https://github.com/thakerpragnesh/structured-pruning.git
 cd structured-pruning
 pip install -e ".[dev,vision-experiments,transformer-experiments,research]"
-pytest tests/ -v                        # 390 tests (3 skipped without a GPU)
+pytest tests/ -v                        # 555 tests (3 skipped without a GPU)
 python experiments/00_demo.py           # full pipeline, seconds
 python experiments/01_vgg_cifar10_sweep.py --smoke
 python experiments/06_generic_pruning.py --smoke
 python experiments/07_quantization.py   # pruning + all three quantization methods
 python experiments/08_transformer_techniques.py --smoke   # prunelib.transformer end to end
+python experiments/09_llm_prune.py --smoke               # LLM recipe on a random tiny Qwen3
 python experiments/research/run_study.py --smoke --variants all   # the GLUE study harness
 ```
 

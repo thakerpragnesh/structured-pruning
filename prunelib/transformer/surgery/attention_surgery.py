@@ -24,6 +24,15 @@ a head's contribution is a function of the input". That reasoning would rule
 out FFN compensation too. It was wrong, and the option now exists
 (`compensate_bias=True`, with `head_calibration.HeadStats`).
 
+**Grouped-query attention** (Llama, Mistral, Qwen) has fewer key/value heads
+than query heads: query head `h` reads key/value head `h // group_size`, and
+the model rebuilds that mapping from one integer, the group size. Removing
+query heads is therefore only valid if every surviving key/value head keeps
+the same number of query heads; `resize_grouped` enforces that, drops the
+key/value heads whose whole group is gone, and refuses any other pattern with
+the per-group counts it found. `resize` is the multi-head special case
+(group size 1) and is unchanged.
+
 There is still **no merge** option. A dropped FFN twin can be folded into a
 survivor because both neurons are scalars along fixed output columns. A
 head is a rank-`head_dim` map behind its own attention pattern: two heads
@@ -63,6 +72,12 @@ class AttentionSurgeon:
                 f"query output size {out_features} is not divisible by num_heads {num_heads}; "
                 "num_heads does not match this layer's actual Q/K/V layout."
             )
+        if key.weight.shape[0] != out_features:
+            raise ValueError(
+                f"key has {key.weight.shape[0]} output rows but query has {out_features}: this "
+                "looks like grouped-query attention. Use `resize_grouped` (with num_kv_heads), "
+                "which keeps the query heads and key/value heads consistent."
+            )
         if output.weight.shape[1] != out_features:
             raise ValueError(
                 f"Attention block is inconsistent: query/key/value produce {out_features} "
@@ -99,6 +114,93 @@ class AttentionSurgeon:
         new_value = self._slice_out_features(value, row_keep)
         new_output = self._slice_in_features(output, row_keep, bias_delta=bias_delta)
         return new_query, new_key, new_value, new_output, len(keep_heads)
+
+    def resize_grouped(self, query: nn.Linear, key: nn.Linear, value: nn.Linear,
+                       output: nn.Linear, num_heads: int, num_kv_heads: int, head_indices,
+                       stats=None, compensate_bias: bool = False):
+        """Grouped-query counterpart of `resize`. Returns
+        `(query, key, value, output, num_heads, num_kv_heads)`.
+
+        `query` has `num_heads` blocks of `head_dim` rows, `key`/`value` have
+        `num_kv_heads` blocks, and `output` takes the `num_heads` blocks as
+        input columns. `head_indices` are the *query* heads to drop. The
+        surviving query heads must leave every key/value head either with
+        no query heads (it is then removed too) or with the same number as
+        every other survivor; anything else raises, because the layer could
+        not express it. `stats` and `compensate_bias` work as in `resize`,
+        per query head.
+        """
+        q_rows = query.weight.shape[0]
+        if num_heads < 1 or q_rows % num_heads:
+            raise ValueError(
+                f"query output size {q_rows} is not divisible by num_heads {num_heads}; "
+                "num_heads does not match this layer's actual Q/K/V layout."
+            )
+        if num_kv_heads < 1 or num_heads % num_kv_heads:
+            raise ValueError(
+                f"{num_heads} query heads cannot share {num_kv_heads} key/value heads evenly."
+            )
+        head_dim = q_rows // num_heads
+        for name, linear in (("key", key), ("value", value)):
+            if linear.weight.shape[0] != num_kv_heads * head_dim:
+                raise ValueError(
+                    f"{name} has {linear.weight.shape[0]} output rows, but {num_kv_heads} "
+                    f"key/value heads of size {head_dim} need {num_kv_heads * head_dim}."
+                )
+        if output.weight.shape[1] != q_rows:
+            raise ValueError(
+                f"Attention block is inconsistent: query produces {q_rows} features but the "
+                f"output projection expects {output.weight.shape[1]} inputs. Check the adapter's "
+                "get_attention_heads() is returning a matching quartet."
+            )
+        group_size = num_heads // num_kv_heads
+
+        drop = {int(h) for h in head_indices}
+        out_of_range = sorted(h for h in drop if h < 0 or h >= num_heads)
+        if out_of_range:
+            raise ValueError(
+                f"head_indices contains out-of-range head indices {out_of_range[:5]} "
+                f"for a layer with {num_heads} heads."
+            )
+        keep_heads = [h for h in range(num_heads) if h not in drop]
+        if not keep_heads:
+            raise ValueError(
+                "Selection would remove every head, which collapses the attention block. "
+                "Keep at least one head."
+            )
+
+        kept_per_group = {}
+        for h in keep_heads:
+            kept_per_group.setdefault(h // group_size, []).append(h)
+        counts = {g: len(heads) for g, heads in kept_per_group.items()}
+        if len(set(counts.values())) != 1:
+            raise ValueError(
+                "Grouped-query attention needs every surviving key/value group to keep the same "
+                f"number of query heads, but the kept counts per group are {counts} (group size "
+                f"{group_size}). Keep the same number from each group, or drop whole groups -- "
+                "`head_selectors.GQAHeadSelector` produces such a selection."
+            )
+        kept_groups = sorted(kept_per_group)
+
+        device = query.weight.device
+        q_keep = torch.cat([
+            torch.arange(h * head_dim, (h + 1) * head_dim, device=device) for h in keep_heads
+        ])
+        kv_keep = torch.cat([
+            torch.arange(g * head_dim, (g + 1) * head_dim, device=key.weight.device)
+            for g in kept_groups
+        ])
+
+        bias_delta = None
+        if compensate_bias:
+            bias_delta = self._bias_compensation(output, stats, num_heads, head_dim, sorted(drop))
+
+        new_query = self._slice_out_features(query, q_keep)
+        new_key = self._slice_out_features(key, kv_keep)
+        new_value = self._slice_out_features(value, kv_keep.to(value.weight.device))
+        new_output = self._slice_in_features(output, q_keep.to(output.weight.device),
+                                             bias_delta=bias_delta)
+        return new_query, new_key, new_value, new_output, len(keep_heads), len(kept_groups)
 
     @staticmethod
     def _bias_compensation(output: nn.Linear, stats, num_heads: int, head_dim: int, dropped):
