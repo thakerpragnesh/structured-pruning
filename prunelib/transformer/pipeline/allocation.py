@@ -138,6 +138,14 @@ class PrunableStructure(ABC):
     def prune_to(self, layer_idx: int, keep) -> int:
         """Cut this layer down to exactly the units `keep`. Returns units kept."""
 
+    def validate_global(self, layer_indices) -> None:
+        """Raise `ValueError` if `layer_indices` cannot be cut by model-wide
+        ranking, which keeps whichever units score highest with no regard
+        for how they are arranged. The default accepts everything; a
+        structure whose units have to be kept in a pattern (grouped-query
+        heads) overrides it, so the refusal comes before any layer is cut.
+        """
+
 
 class AllocationStrategy(ABC):
     """How a model-wide prune distributes its budget over layers."""
@@ -203,6 +211,7 @@ class GlobalAllocation(AllocationStrategy):
                 f"each other, but {type(selector).__name__} is not {article} {name}. Use a "
                 f"scoring criterion ({structure.rankable_examples}), or allocation='uniform'."
             )
+        structure.validate_global(layer_indices)
         per_layer_scores = {
             idx: normalize_scores(
                 selector.importance(structure.context(idx)).detach().float().cpu(),

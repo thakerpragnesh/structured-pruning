@@ -30,6 +30,10 @@ from .models.adapters import (
     AttentionLayerAdapter,
     TransformerLayerAdapter,
     BertLayerAdapter,
+    GatedFFNLayerAdapter,
+    DecoderLayerAdapter,
+    LlamaLayerAdapter,
+    Qwen3LayerAdapter,
     register_adapter,
     resolve_adapter,
 )
@@ -55,7 +59,7 @@ from .measurement.ffn_calibration import CalibrationStats, FFNCalibrator
 from .measurement.head_calibration import HeadStats, HeadCalibrator
 from .analysis.clustering import kmeans_assign
 from .analysis.network_scanner import NetworkSaliencyScanner
-from .analysis.head_analysis import AttentionHeadAnalyzer, ov_norms, ov_similarity
+from .analysis.head_analysis import AttentionHeadAnalyzer, expand_kv_heads, ov_norms, ov_similarity
 from .surgery.ffn_surgery import FFNSurgeon
 from .surgery.attention_surgery import AttentionSurgeon
 from .selection.ffn_selectors import (
@@ -74,6 +78,7 @@ from .selection.head_selectors import (
     ActivationAwareHeadSelector,
     GradientHeadSelector,
     RedundantHeadSelector,
+    GQAHeadSelector,
     HEAD_SIMILARITIES,
 )
 from .pipeline.workflow import (
@@ -95,6 +100,10 @@ __all__ = [
     "AttentionLayerAdapter",
     "TransformerLayerAdapter",
     "BertLayerAdapter",
+    "GatedFFNLayerAdapter",
+    "DecoderLayerAdapter",
+    "LlamaLayerAdapter",
+    "Qwen3LayerAdapter",
     "register_adapter",
     "resolve_adapter",
     "PruneBudgetMixin",
@@ -121,6 +130,7 @@ __all__ = [
     "kmeans_assign",
     "NetworkSaliencyScanner",
     "AttentionHeadAnalyzer",
+    "expand_kv_heads",
     "ov_norms",
     "ov_similarity",
     "FFNSurgeon",
@@ -138,6 +148,7 @@ __all__ = [
     "ActivationAwareHeadSelector",
     "GradientHeadSelector",
     "RedundantHeadSelector",
+    "GQAHeadSelector",
     "HEAD_SIMILARITIES",
     "prune_ffn_layer",
     "prune_model_ffn",

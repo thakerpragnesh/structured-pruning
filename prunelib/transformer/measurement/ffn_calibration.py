@@ -36,7 +36,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .hooks import flatten_tokens, run_hooked
+from .hooks import activation_registration, flatten_tokens, run_hooked
 from ..models.adapters import resolve_adapter
 
 
@@ -144,7 +144,7 @@ class FFNCalibrator:
             return hook
 
         registrations = [
-            (self.adapter.get_activation_module(idx), make_hook(totals[idx]), False)
+            activation_registration(self.adapter, idx, make_hook(totals[idx]))
             for idx in layer_indices
         ]
         run_hooked(self.model, batches, registrations, state, max_batches=max_batches)
@@ -200,8 +200,8 @@ class FFNCalibrator:
             totals["sum"] = batch_sum if totals["sum"] is None else totals["sum"] + batch_sum
             totals["tokens"] += acts.shape[0]
 
-        module = self.adapter.get_activation_module(layer_idx)
-        run_hooked(self.model, batches, [(module, hook, False)], state, max_batches=max_batches)
+        run_hooked(self.model, batches, [activation_registration(self.adapter, layer_idx, hook)],
+                   state, max_batches=max_batches)
 
         if totals["tokens"] == 0:
             raise ValueError("Calibration saw no tokens -- `batches` was empty or fully masked.")

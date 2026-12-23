@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from ..analysis.head_analysis import expand_kv_heads
+
 if TYPE_CHECKING:  # annotations only: contexts carry stats, they never compute them
     from ..measurement.ffn_calibration import CalibrationStats
     from ..measurement.head_calibration import HeadStats
@@ -47,6 +49,9 @@ class FFNContext:
     # (neurons, neurons) Gram matrix -- see TwinRedundancySelector / _merge_scale in
     # ffn_selectors.py for why only these specific off-diagonal terms are worth computing).
     cross_moments: Optional[dict] = None
+    # True for a gated (SwiGLU) block, where `intermediate_weight` is
+    # `[W_gate | W_up]` -- see `from_gated_layers`.
+    gated: bool = False
 
     @property
     def num_neurons(self) -> int:
@@ -81,6 +86,32 @@ class FFNContext:
             stats=stats,
             layer_index=layer_index,
             cross_moments=cross_moments,
+        )
+
+    @classmethod
+    def from_gated_layers(cls, gate, up, down, stats=None, layer_index=None,
+                          cross_moments=None) -> "FFNContext":
+        """Build a context from a live `(gate, up, down)` Linear triple.
+
+        In a gated FFN, neuron `i` computes `act(gate_i . x) * (up_i . x)`
+        and writes `down[:, i]`. Neuron `i`'s input weights are therefore
+        row `i` of *both* `gate` and `up`, and `intermediate_weight` is
+        their concatenation `[W_gate | W_up]`, shape `(neurons, 2 * hidden)`.
+        Every criterion written against `intermediate_weight` (L1/L2/Max-k
+        scorers, in/out norms, weight clustering) then sees all of a
+        neuron's inputs without knowing the block is gated. The result is a
+        copy, so it costs one transient `(neurons, 2 * hidden)` tensor per
+        layer; the context is still read-only.
+        """
+        return cls(
+            intermediate_weight=torch.cat([gate.weight.data, up.weight.data], dim=1),
+            output_weight=down.weight.data,
+            intermediate_bias=None,
+            output_bias=None if down.bias is None else down.bias.data,
+            stats=stats,
+            layer_index=layer_index,
+            cross_moments=cross_moments,
+            gated=True,
         )
 
 
@@ -171,6 +202,9 @@ class HeadContext:
     stats: Optional["HeadStats"] = None
     gradient_importance: Optional[torch.Tensor] = None  # (num_heads,)
     layer_index: Optional[int] = None
+    # Key/value head count under grouped-query attention; None means
+    # multi-head attention (one key/value head per query head).
+    num_kv_heads: Optional[int] = None
 
     def __post_init__(self):
         rows = self.query_weight.shape[0]
@@ -184,10 +218,46 @@ class HeadContext:
                 f"Attention block is inconsistent: query/key/value produce {rows} features "
                 f"but the output projection expects {self.output_weight.shape[1]} inputs."
             )
+        if self.num_kv_heads is not None:
+            if self.num_kv_heads < 1 or self.num_heads % self.num_kv_heads:
+                raise ValueError(
+                    f"{self.num_heads} query heads cannot share {self.num_kv_heads} key/value "
+                    "heads evenly."
+                )
+            kv_rows = self.num_kv_heads * (rows // self.num_heads)
+            for name, weight in (("key", self.key_weight), ("value", self.value_weight)):
+                if weight.shape[0] != kv_rows:
+                    raise ValueError(
+                        f"{name} projection has {weight.shape[0]} output rows, but "
+                        f"{self.num_kv_heads} key/value heads of size {rows // self.num_heads} "
+                        f"need {kv_rows}."
+                    )
 
     @property
     def head_dim(self) -> int:
         return self.query_weight.shape[0] // self.num_heads
+
+    @property
+    def kv_heads(self) -> int:
+        """Key/value head count (`num_heads` under multi-head attention)."""
+        return self.num_heads if self.num_kv_heads is None else self.num_kv_heads
+
+    @property
+    def group_size(self) -> int:
+        """Query heads per key/value head; 1 under multi-head attention."""
+        return self.num_heads // self.kv_heads
+
+    @property
+    def is_grouped(self) -> bool:
+        return self.group_size > 1
+
+    def value_weight_per_head(self) -> torch.Tensor:
+        """`value_weight` with one row block per *query* head (see
+        `head_analysis.expand_kv_heads`): what criteria that pair each head's
+        value map with its own output columns need under grouped-query
+        attention. The live `value_weight` itself when attention is
+        multi-head."""
+        return expand_kv_heads(self.value_weight, self.kv_heads, self.num_heads)
 
     def require_stats(self, criterion_name: str):
         """Return `stats`, or explain which step the caller skipped."""
@@ -225,7 +295,8 @@ class HeadContext:
 
     @classmethod
     def from_layers(cls, query, key, value, output, num_heads, stats=None,
-                    gradient_importance=None, layer_index=None) -> "HeadContext":
+                    gradient_importance=None, layer_index=None,
+                    num_kv_heads=None) -> "HeadContext":
         """Build a context from a live `(query, key, value, output)` Linear quartet."""
         return cls(
             query_weight=query.weight.data,
@@ -236,4 +307,5 @@ class HeadContext:
             stats=stats,
             gradient_importance=gradient_importance,
             layer_index=layer_index,
+            num_kv_heads=num_kv_heads,
         )

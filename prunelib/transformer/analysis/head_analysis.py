@@ -50,8 +50,41 @@ def flat_query_heads(query_weight: torch.Tensor, num_heads: int) -> torch.Tensor
     return w_q.reshape(num_heads, head_dim * in_features).float()
 
 
-def ov_gram(value_weight: torch.Tensor, output_weight: torch.Tensor, num_heads: int) -> torch.Tensor:
+def expand_kv_heads(weight: torch.Tensor, num_kv_heads: int, num_heads: int) -> torch.Tensor:
+    """Repeat a key/value projection's per-head row blocks so that there is
+    one block per *query* head: the weight a grouped-query layer effectively
+    applies to each query head.
+
+    `weight` is `(num_kv_heads * head_dim, in)`. Query head `h` reads
+    key/value head `h // (num_heads // num_kv_heads)` -- HuggingFace's
+    `repeat_kv`, which is `repeat_interleave` along the head axis -- so the
+    result is `(num_heads * head_dim, in)` with each kv block repeated
+    `num_heads // num_kv_heads` times in a row. With
+    `num_kv_heads == num_heads` it is `weight` itself.
+    """
+    if num_kv_heads == num_heads:
+        return weight
+    if num_kv_heads < 1 or num_heads % num_kv_heads:
+        raise ValueError(
+            f"{num_heads} query heads cannot share {num_kv_heads} key/value heads evenly."
+        )
+    rows, in_features = weight.shape
+    if rows % num_kv_heads:
+        raise ValueError(
+            f"key/value output size {rows} is not divisible by num_kv_heads {num_kv_heads}."
+        )
+    blocks = weight.reshape(num_kv_heads, rows // num_kv_heads, in_features)
+    return blocks.repeat_interleave(num_heads // num_kv_heads, dim=0).reshape(-1, in_features)
+
+
+def ov_gram(value_weight: torch.Tensor, output_weight: torch.Tensor, num_heads: int,
+            num_kv_heads: int = None) -> torch.Tensor:
     """`(num_heads, num_heads)` Frobenius inner products between heads' OV circuits.
+
+    With grouped-query attention, pass `num_kv_heads`: `value_weight` then
+    has one block per key/value head and is expanded so that each query
+    head is paired with the value block it actually reads. Heads in one
+    group share a `W_V` but not a `W_O`, so their circuits still differ.
 
     `value_weight` is `(all_head_size, hidden_in)` -- head `h` owns rows
     `[h*d, (h+1)*d)`; `output_weight` is `(hidden_out, all_head_size)` --
@@ -59,6 +92,8 @@ def ov_gram(value_weight: torch.Tensor, output_weight: torch.Tensor, num_heads: 
     `<W_O[:, h] W_V[h], W_O[:, g] W_V[g]>_F`; the diagonal is each head's
     squared OV norm.
     """
+    if num_kv_heads is not None:
+        value_weight = expand_kv_heads(value_weight, num_kv_heads, num_heads)
     rows = value_weight.shape[0]
     if rows % num_heads or output_weight.shape[1] != rows:
         raise ValueError(
@@ -74,20 +109,21 @@ def ov_gram(value_weight: torch.Tensor, output_weight: torch.Tensor, num_heads: 
     return (out_gram * value_gram).sum(dim=(-1, -2))
 
 
-def ov_norms(value_weight: torch.Tensor, output_weight: torch.Tensor, num_heads: int) -> torch.Tensor:
+def ov_norms(value_weight: torch.Tensor, output_weight: torch.Tensor, num_heads: int,
+             num_kv_heads: int = None) -> torch.Tensor:
     """`(num_heads,)` Frobenius norm of each head's OV circuit `W_O[:, h] W_V[h]`."""
-    return ov_gram(value_weight, output_weight, num_heads).diagonal().clamp_min(0).sqrt()
+    return ov_gram(value_weight, output_weight, num_heads, num_kv_heads).diagonal().clamp_min(0).sqrt()
 
 
 def ov_similarity(value_weight: torch.Tensor, output_weight: torch.Tensor, num_heads: int,
-                  eps: float = 1e-12) -> torch.Tensor:
+                  eps: float = 1e-12, num_kv_heads: int = None) -> torch.Tensor:
     """`(num_heads, num_heads)` cosine similarity between heads' OV circuits.
 
     Signed: two heads whose OV circuits point in opposite directions
     (cosine near -1) cancel rather than duplicate each other, so they are
     not redundant and must not look it.
     """
-    gram = ov_gram(value_weight, output_weight, num_heads)
+    gram = ov_gram(value_weight, output_weight, num_heads, num_kv_heads)
     norms = gram.diagonal().clamp_min(0).sqrt()
     return gram / (norms.unsqueeze(0) * norms.unsqueeze(1)).clamp_min(eps)
 
@@ -124,11 +160,13 @@ class AttentionHeadAnalyzer:
 
     def _value_output(self, layer_idx: int):
         _, _, value, output = self.adapter.get_attention_heads(layer_idx)
-        return value.weight, output.weight, self.adapter.num_attention_heads(layer_idx)
+        return (value.weight, output.weight, self.adapter.num_attention_heads(layer_idx),
+                self.adapter.num_key_value_heads(layer_idx))
 
     def compute_ov_similarity(self, layer_idx: int):
         """Cosine similarity between heads' OV circuits -- see `ov_similarity`."""
-        return ov_similarity(*self._value_output(layer_idx)).cpu().numpy()
+        value, output, num_heads, num_kv_heads = self._value_output(layer_idx)
+        return ov_similarity(value, output, num_heads, num_kv_heads=num_kv_heads).cpu().numpy()
 
     def compute_ov_norms(self, layer_idx: int):
         """Frobenius norm of each head's OV circuit -- see `ov_norms`."""
