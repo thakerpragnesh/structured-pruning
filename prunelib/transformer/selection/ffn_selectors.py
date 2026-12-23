@@ -76,8 +76,9 @@ class SaliencySelector(ImportanceSelector):
     `SaliencyScorer`, dropping `prune_percent`% of the lowest scorers.
     """
 
-    def __init__(self, scorer, prune_percent: float, min_keep: int = 1):
-        super().__init__(prune_percent, min_keep)
+    def __init__(self, scorer, prune_percent: float, min_keep: int = 1,
+                 round_to_multiple: int = 1):
+        super().__init__(prune_percent, min_keep, round_to_multiple)
         self.scorer = scorer
 
     def importance(self, ctx: FFNContext) -> torch.Tensor:
@@ -93,8 +94,9 @@ class InOutNormSelector(ImportanceSelector):
     norm mask a dead output column.
     """
 
-    def __init__(self, prune_percent: float, p: float = 2.0, min_keep: int = 1):
-        super().__init__(prune_percent, min_keep)
+    def __init__(self, prune_percent: float, p: float = 2.0, min_keep: int = 1,
+                 round_to_multiple: int = 1):
+        super().__init__(prune_percent, min_keep, round_to_multiple)
         self.p = p
 
     def importance(self, ctx: FFNContext) -> torch.Tensor:
@@ -122,8 +124,9 @@ class ActivationAwareSelector(ImportanceSelector):
     `"rms"` to weight occasional large excursions more heavily.
     """
 
-    def __init__(self, prune_percent: float, p: float = 2.0, statistic: str = "mean_abs", min_keep: int = 1):
-        super().__init__(prune_percent, min_keep)
+    def __init__(self, prune_percent: float, p: float = 2.0, statistic: str = "mean_abs", min_keep: int = 1,
+                 round_to_multiple: int = 1):
+        super().__init__(prune_percent, min_keep, round_to_multiple)
         if statistic not in ("mean_abs", "rms"):
             raise ValueError(f"statistic must be 'mean_abs' or 'rms', got {statistic!r}")
         self.p = p
@@ -235,8 +238,9 @@ class WeightClusterRedundancySelector(PruneBudgetMixin, NeuronSelector):
         merge: bool = False,
         kmeans_iters: int = 50,
         seed: int = 0,
+        round_to_multiple: int = 1,
     ):
-        super().__init__(prune_percent, min_keep)
+        super().__init__(prune_percent, min_keep, round_to_multiple)
         self.merge = merge
         self.kmeans_iters = kmeans_iters
         self.seed = seed

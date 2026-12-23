@@ -49,6 +49,7 @@ def test_group_reduction_changes_which_group_wins(decoder):
     assert GQAHeadSelector(base, "group", reduce="max").select(ctx) == [0, 1, 2, 3]
 
 
+@pytest.mark.filterwarnings("ignore:GQAHeadSelector")  # these percentages are deliberately unreachable
 @pytest.mark.parametrize("granularity", ["within_group", "group"])
 @pytest.mark.parametrize("percent", [10, 25, 50, 75, 90])
 def test_every_selection_is_a_valid_grouped_layout(decoder, granularity, percent):
@@ -61,6 +62,7 @@ def test_every_selection_is_a_valid_grouped_layout(decoder, granularity, percent
     assert keep == sorted(keep) and len(keep) >= 1
 
 
+@pytest.mark.filterwarnings("ignore:GQAHeadSelector")
 def test_min_keep_is_respected_per_group(decoder):
     keep = GQAHeadSelector(FixedScores(list(range(8)), 95, min_keep=6)).select(ctx_of(decoder))
     assert len(keep) >= 6
@@ -175,3 +177,26 @@ def test_mixed_models_keep_working_when_only_some_layers_are_pruned():
     assert model.layers[1].self_attn.q_proj.out_features == 16
     with torch.no_grad():
         assert model(ids()).shape == (2, 5, 16)
+
+
+def test_an_unreachable_percentage_warns_with_the_realized_cut():
+    model = StubDecoder(num_heads=8, num_kv_heads=4, head_dim=4)   # group size 2
+    ctx = ctx_of(model, kv=4)
+    selector = GQAHeadSelector(FixedScores(list(range(8)), 25))     # 25% asked; only 0%/50% exist
+    with pytest.warns(UserWarning, match=r"asked to prune 25% .* prunes 0% .*8 of 8 kept"):
+        assert selector.select(ctx) == list(range(8))
+
+
+def test_a_reachable_percentage_does_not_warn(decoder, recwarn):
+    GQAHeadSelector(FixedScores(list(range(8)), 50)).select(ctx_of(decoder))
+    assert not [w for w in recwarn if "GQAHeadSelector" in str(w.message)]
+
+
+def test_the_warning_tolerance_is_configurable():
+    model = StubDecoder(num_heads=8, num_kv_heads=4, head_dim=4)
+    ctx = ctx_of(model, kv=4)
+    quiet = GQAHeadSelector(FixedScores(list(range(8)), 25), tolerance=30)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        quiet.select(ctx)

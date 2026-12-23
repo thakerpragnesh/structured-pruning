@@ -28,6 +28,12 @@ research = [
     "scipy>=1.10",
     "matplotlib>=3.7",
 ]
+# experiments/09_llm_prune.py on a real checkpoint (Llama / Qwen3) and zero_shot_eval.
+llm-experiments = [
+    "transformers>=4.51",   # Qwen3
+    "datasets>=2.19",       # WikiText-2 for perplexity and calibration
+    "lm-eval>=0.4",         # zero_shot_eval only
+]
 dev = ["pytest>=7.0", "pandas>=1.5"]
 
 [project.urls]

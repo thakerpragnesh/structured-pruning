@@ -28,6 +28,8 @@ from collections.abc import Mapping
 
 import torch
 
+from ..selection.budget import aligned_count
+
 
 def _mean_scale(scores):
     return scores.mean()
@@ -75,10 +77,17 @@ def normalize_scores(scores: torch.Tensor, normalize: str) -> torch.Tensor:
 
 
 def global_keep_from_scores(per_layer_scores, layer_indices, prune_percent, min_keep,
-                            min_keep_ratio) -> dict:
+                            min_keep_ratio, round_to_multiple: int = 1) -> dict:
     """`{layer: keep_indices}` from already-normalised per-layer scores:
     the global top-k, then each layer floored at `min_keep_ratio` of its
-    size (and never below `min_keep`)."""
+    size (and never below `min_keep`).
+
+    With `round_to_multiple > 1` each layer's count is then moved to the
+    nearest multiple (`budget.aligned_count`) and the layer keeps its own
+    top-scoring units to that count. Within a layer the global survivors are
+    exactly its top-scoring units, so this only adds or removes units at the
+    margin. The model-wide total therefore lands near the requested budget
+    rather than on it, by up to `multiple / 2` units per layer."""
     flat = torch.cat([per_layer_scores[idx] for idx in layer_indices])
     total = flat.numel()
     n_keep_total = max(1, round(total * (1 - prune_percent / 100)))
@@ -109,7 +118,11 @@ def global_keep_from_scores(per_layer_scores, layer_indices, prune_percent, min_
             keep = torch.topk(scores, k=floor).indices
         else:
             keep = layer_mask.nonzero(as_tuple=True)[0]
-        keep_by_layer[idx] = keep.tolist()
+        if round_to_multiple > 1:
+            target = aligned_count(len(keep), n, min_keep, round_to_multiple)
+            if target != len(keep):
+                keep = torch.topk(scores, k=target).indices
+        keep_by_layer[idx] = sorted(keep.tolist())
     return keep_by_layer
 
 
@@ -221,7 +234,7 @@ class GlobalAllocation(AllocationStrategy):
         }
         keep_by_layer = global_keep_from_scores(
             per_layer_scores, layer_indices, selector.prune_percent, selector.min_keep,
-            self.min_keep_ratio,
+            self.min_keep_ratio, getattr(selector, "round_to_multiple", 1),
         )
         return {idx: structure.prune_to(idx, keep_by_layer[idx]) for idx in layer_indices}
 

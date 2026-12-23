@@ -21,7 +21,7 @@ def model_device(model) -> torch.device:
     device = getattr(model, "device", None)
     if device is not None:
         return device
-    return next(model.parameters()).device
+    return next(model.parameters(), torch.empty(0)).device  # a parameterless model is on the CPU
 
 
 def flatten_tokens(tensor: torch.Tensor, mask) -> torch.Tensor:

@@ -28,7 +28,7 @@ package and one test suite.
 **2. A tested reference implementation of the mask-then-compress design.**
 `prunelib/masking.py` implements the two-phase workflow — mask channels
 during pruning via `torch.nn.utils.prune.custom_from_mask`, physically
-compress once at the end — cleanly and with a real test suite (480 tests,
+compress once at the end — cleanly and with a real test suite (555 tests,
 CI on every push). If you're implementing that pattern elsewhere
 (including in `pruning_framwork_v4`, which arrived at a similar design
 independently), this is a working, tested reference for it.
@@ -480,7 +480,7 @@ archive/
         train.py, pipeline.py           pruning_framwork_v4, see
                                          LEGACY_PIPELINE_MIGRATION.md
 tests/          191 core tests, each naming the defect or behavior it guards against
-    transformer/  289 tests for prunelib.transformer (BERT- and Llama-shaped stub models, no download)
+    transformer/  364 tests for prunelib.transformer (BERT- and Llama-shaped stub models, no download)
 ```
 
 ## Citation

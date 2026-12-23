@@ -9,6 +9,9 @@ need from it.
   contribution moments) and Michel et al. gradient importance.
 - `activation_recording` -- `ActivationRecorder`: the full per-token firing
   pattern, for twin detection.
+- `perplexity` -- `perplexity` on a token stream (the WikiText-2 protocol),
+  `calibration_batches`, `tokenize_corpus`, `load_text`.
+- `zero_shot` -- `zero_shot_eval`: a thin wrapper over lm-evaluation-harness.
 
 Depends on: `models`.
 """

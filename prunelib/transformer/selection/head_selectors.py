@@ -31,6 +31,7 @@ All but `RedundantHeadSelector` are `HeadImportanceSelector`s -- they
 produce a per-head score -- which is what `prune_model_attention`'s
 global allocation needs to rank heads across layers.
 """
+import warnings
 from abc import ABC, abstractmethod
 
 import torch
@@ -107,8 +108,9 @@ class ActivationAwareHeadSelector(HeadImportanceSelector):
     almost free to remove.
     """
 
-    def __init__(self, prune_percent: float, statistic: str = "rms", min_keep: int = 1):
-        super().__init__(prune_percent, min_keep)
+    def __init__(self, prune_percent: float, statistic: str = "rms", min_keep: int = 1,
+                 round_to_multiple: int = 1):
+        super().__init__(prune_percent, min_keep, round_to_multiple)
         if statistic not in ("rms", "std"):
             raise ValueError(f"statistic must be 'rms' or 'std', got {statistic!r}")
         self.statistic = statistic
@@ -177,8 +179,8 @@ class RedundantHeadSelector(PruneBudgetMixin, HeadSelector):
     """
 
     def __init__(self, prune_percent: float, similarity: str = "ov", threshold: float = None,
-                 min_keep: int = 1):
-        super().__init__(prune_percent, min_keep)
+                 min_keep: int = 1, round_to_multiple: int = 1):
+        super().__init__(prune_percent, min_keep, round_to_multiple)
         if similarity not in HEAD_SIMILARITIES:
             raise ValueError(
                 f"similarity must be one of {sorted(HEAD_SIMILARITIES)}, got {similarity!r}"
@@ -237,6 +239,14 @@ class GQAHeadSelector(HeadSelector):
     With multi-head attention (`group_size == 1`) there is nothing to
     constrain, so it simply defers to `base`.
 
+    **Granularity is coarse, and it can silently round a cut away.** The only
+    valid cuts keep `r` of each group's `group_size` heads (or whole groups),
+    so with a group size of 2 the reachable fractions are 0% and 50%: asking
+    for 25% rounds to keeping everything. When the realized fraction misses
+    the requested one by more than `tolerance` (default 5 points) this warns
+    with both numbers, because a comparison table that says "25%" over a
+    model that was not cut at all is the kind of error that survives review.
+
     Not a `HeadImportanceSelector`, deliberately: it has no per-head score
     to offer a model-wide ranking, and `allocation="global"` ranks heads
     independently, which would produce uneven groups. It is rejected there
@@ -251,7 +261,7 @@ class GQAHeadSelector(HeadSelector):
     }
 
     def __init__(self, base: HeadImportanceSelector, granularity: str = "within_group",
-                 reduce: str = "sum"):
+                 reduce: str = "sum", tolerance: float = 5.0):
         if not isinstance(base, HeadImportanceSelector):
             raise TypeError(
                 f"GQAHeadSelector wraps a scoring selector (a HeadImportanceSelector such as "
@@ -265,6 +275,18 @@ class GQAHeadSelector(HeadSelector):
         self.base = base
         self.granularity = granularity
         self.reduce = reduce
+        self.tolerance = tolerance
+
+    def _warn_if_off_target(self, ctx: HeadContext, kept: int) -> None:
+        realized = 100 * (1 - kept / ctx.num_heads)
+        if abs(realized - self.base.prune_percent) > self.tolerance:
+            warnings.warn(
+                f"GQAHeadSelector: asked to prune {self.base.prune_percent:g}% of heads, but with "
+                f"{ctx.kv_heads} key/value heads of {ctx.group_size} query heads each the nearest "
+                f"valid cut (granularity={self.granularity!r}) prunes {realized:g}% "
+                f"({kept} of {ctx.num_heads} kept). Pick a percentage the layout can express.",
+                stacklevel=3,
+            )
 
     def select(self, ctx: HeadContext) -> list:
         if not ctx.is_grouped:
@@ -281,4 +303,5 @@ class GQAHeadSelector(HeadSelector):
             per = keep_count(ctx.group_size, self.base.prune_percent, max(1, floor))
             top = torch.topk(per_group, k=per, dim=1).indices  # (kv_heads, per)
             keep = [g * ctx.group_size + int(j) for g in range(ctx.kv_heads) for j in top[g]]
+        self._warn_if_off_target(ctx, len(keep))
         return _validated_keep(keep, ctx.num_heads)
